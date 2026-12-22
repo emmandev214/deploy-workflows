@@ -1,16 +1,16 @@
 name: cPanel Deploy (reusable)
 
+# Checks out the repo on GitHub, optionally runs npm build, uploads the files
+# to the server with rsync, then runs ~/deploy/after-upload.sh on the server.
+# The server never pulls from GitHub, so no deploy keys are needed.
+
 on:
   workflow_call:
     inputs:
       app_path:             # project folder on the server, e.g. ~/public_html/hr_form
         required: true
         type: string
-      branch:
-        required: false
-        type: string
-        default: main
-      node_build:           # true = run npm ci + npm run build on GitHub, then upload
+      node_build:           # true = npm ci + npm run build before uploading
         required: false
         type: boolean
         default: false
@@ -18,11 +18,7 @@ on:
         required: false
         type: string
         default: "20"
-      build_dir:            # where npm run build outputs, e.g. public/build or dist
-        required: false
-        type: string
-        default: public/build
-      build_target:         # where to put it on the server, relative to app_path (empty = same as build_dir)
+      extra_excludes:       # extra paths to never upload/overwrite, space-separated
         required: false
         type: string
         default: ""
@@ -38,7 +34,6 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout
-        if: inputs.node_build
         uses: actions/checkout@v4
 
       - name: Set up Node
@@ -61,20 +56,35 @@ jobs:
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -p "${{ vars.SSH_PORT }}" "${{ vars.SSH_HOST }}" >> ~/.ssh/known_hosts
 
-      - name: Deploy code (git pull, composer, migrate)
+      - name: Upload files
+        run: |
+          # paths relative to the home folder work for both rsync and ssh
+          APP="${{ inputs.app_path }}"
+          APP="${APP#\~/}"
+
+          # Server-only files that must never be overwritten
+          EXCLUDES=(
+            --exclude='.git/'
+            --exclude='.github/'
+            --exclude='.env'
+            --exclude='node_modules/'
+            --exclude='vendor/'
+            --exclude='storage/'
+            --exclude='bootstrap/cache/'
+            --exclude='public/storage'
+            --exclude='/.htaccess'
+            --exclude='/public/.htaccess'
+            --exclude='.user.ini'
+            --exclude='error_log'
+          )
+          for p in ${{ inputs.extra_excludes }}; do EXCLUDES+=(--exclude="$p"); done
+
+          rsync -az "${EXCLUDES[@]}" \
+            -e "ssh -i ~/.ssh/id_ed25519 -p ${{ vars.SSH_PORT }}" \
+            ./ "${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}:$APP/"
+
+      - name: Finish on server (composer, migrate, caches)
         run: |
           ssh -i ~/.ssh/id_ed25519 -p "${{ vars.SSH_PORT }}" \
             "${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}" \
-            "bash ~/deploy/deploy.sh '${{ inputs.app_path }}' '${{ inputs.branch }}'"
-
-      - name: Upload build files
-        if: inputs.node_build
-        run: |
-          TARGET="${{ inputs.build_target }}"
-          [ -z "$TARGET" ] && TARGET="${{ inputs.build_dir }}"
-          # never use --delete when uploading into the project root (it would wipe the project)
-          if [ "$TARGET" = "." ]; then DEL=""; else DEL="--delete"; fi
-          rsync -az $DEL \
-            -e "ssh -i ~/.ssh/id_ed25519 -p ${{ vars.SSH_PORT }}" \
-            "${{ inputs.build_dir }}/" \
-            "${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}:${{ inputs.app_path }}/$TARGET/"
+            "bash ~/deploy/after-upload.sh '${{ inputs.app_path }}'"
