@@ -1,0 +1,80 @@
+name: cPanel Deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      app_path:             # project folder on the server, e.g. ~/public_html/hr_form
+        required: true
+        type: string
+      branch:
+        required: false
+        type: string
+        default: main
+      node_build:           # true = run npm ci + npm run build on GitHub, then upload
+        required: false
+        type: boolean
+        default: false
+      node_version:
+        required: false
+        type: string
+        default: "20"
+      build_dir:            # where npm run build outputs, e.g. public/build or dist
+        required: false
+        type: string
+        default: public/build
+      build_target:         # where to put it on the server, relative to app_path (empty = same as build_dir)
+        required: false
+        type: string
+        default: ""
+    secrets:
+      SSH_PRIVATE_KEY:
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        if: inputs.node_build
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        if: inputs.node_build
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+
+      - name: Build frontend
+        if: inputs.node_build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -p "${{ vars.SSH_PORT }}" "${{ vars.SSH_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Deploy code (git pull, composer, migrate)
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -p "${{ vars.SSH_PORT }}" \
+            "${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}" \
+            "bash ~/deploy/deploy.sh '${{ inputs.app_path }}' '${{ inputs.branch }}'"
+
+      - name: Upload build files
+        if: inputs.node_build
+        run: |
+          TARGET="${{ inputs.build_target }}"
+          [ -z "$TARGET" ] && TARGET="${{ inputs.build_dir }}"
+          # never use --delete when uploading into the project root (it would wipe the project)
+          if [ "$TARGET" = "." ]; then DEL=""; else DEL="--delete"; fi
+          rsync -az $DEL \
+            -e "ssh -i ~/.ssh/id_ed25519 -p ${{ vars.SSH_PORT }}" \
+            "${{ inputs.build_dir }}/" \
+            "${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}:${{ inputs.app_path }}/$TARGET/"
